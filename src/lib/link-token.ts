@@ -16,21 +16,27 @@ export interface LinkClient {
   linkTokenCreate(req: LinkTokenCreateRequest): Promise<{ data: LinkTokenCreateResponse }>;
 }
 
+/** Returns the webhook URL Plaid calls in production, or undefined in sandbox, which registers none. */
+export function webhookUrl(env: PlaidEnv, siteUrl: string): string | undefined {
+  return env === "production" ? `${siteUrl}/api/plaid/webhook` : undefined;
+}
+
 /**
  * Creates a link token and returns it. With `item` (its opened access token and stored error code), the token opens
  * update mode for that Item, with no products and account selection on when the bank reported new accounts. A new
- * Item asks for 2 years of history. In production both register the webhook URL, so a Fix also repoints an Item
- * whose webhook was never set or went stale.
+ * Item asks for 2 years of history. In production a new Item registers the webhook URL here; update mode does not
+ * change an Item's webhook, so the repair sets it with /item/webhook/update.
  */
 export async function createLinkToken(
   plaid: LinkClient, env: PlaidEnv, siteUrl: string, item?: { accessToken: string; errorCode: string | null },
 ): Promise<string> {
+  const webhook = webhookUrl(env, siteUrl);
   const base = {
     user: { client_user_id: "owner" },
     client_name: "personal-finance",
     country_codes: PLAID_COUNTRY_CODES,
     language: "en",
-    ...(env === "production" ? { webhook: `${siteUrl}/api/plaid/webhook` } : {}),
+    ...(webhook ? { webhook } : {}),
     // OAuth institutions (Chase, WF, US Bank) return here. Must be registered in the Plaid dashboard for production.
     ...(env === "production" ? { redirect_uri: `${siteUrl}/accounts` } : {}),
   };

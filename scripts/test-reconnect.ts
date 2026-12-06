@@ -7,8 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import type { ItemGetRequest, ItemGetResponse, LinkTokenCreateRequest, LinkTokenCreateResponse } from "plaid";
-import { createLinkToken, type LinkClient } from "../src/lib/link-token";
+import type {
+  ItemGetRequest, ItemGetResponse, ItemWebhookUpdateRequest, ItemWebhookUpdateResponse, LinkTokenCreateRequest,
+  LinkTokenCreateResponse,
+} from "plaid";
+import { createLinkToken, webhookUrl, type LinkClient } from "../src/lib/link-token";
 import { repairItem, type RepairClient } from "../src/lib/pipeline/repair";
 import type { SyncResult } from "../src/lib/pipeline/sync";
 import { itemChip } from "../src/lib/item-health";
@@ -46,7 +49,7 @@ async function checkLinkToken() {
     assert.ok(!(k in fix), `update mode sends no ${k}`);
   }
   assert.equal(fix.redirect_uri, `${SITE}/accounts`, "OAuth banks return to the Accounts page");
-  assert.equal(fix.webhook, `${SITE}/api/plaid/webhook`, "a Fix in production repoints the Item's webhook");
+  assert.equal(fix.webhook, `${SITE}/api/plaid/webhook`, "a Fix in production sends the webhook URL");
   assert.deepEqual(fix.user, { client_user_id: "owner" });
   assert.deepEqual(fix.country_codes, ["US"]);
 
@@ -106,17 +109,25 @@ function repairDb(stored: Item, fail = false) {
   return { db: db as unknown as AdminClient, patches };
 }
 
-/** Returns a Plaid client whose /item/get reports `consent` and records the access tokens it was given. */
+/**
+ * Returns a Plaid client whose /item/get and /item/webhook/update report `consent`, and records the access tokens
+ * it was given and the webhook URLs it was asked to set.
+ */
 function itemClient(consent: string | null, fail = false) {
-  const tokens: string[] = [];
+  const tokens: string[] = [], hooks: string[] = [];
+  const answer = <T>(token: string): { data: T } => {
+    tokens.push(token);
+    if (fail) throw Object.assign(new Error("Request failed"), { response: { data: { error_code: "INTERNAL" } } });
+    return { data: { item: { consent_expiration_time: consent } } as T };
+  };
   const client: RepairClient = {
-    async itemGet(req: ItemGetRequest) {
-      tokens.push(req.access_token);
-      if (fail) throw Object.assign(new Error("Request failed"), { response: { data: { error_code: "INTERNAL" } } });
-      return { data: { item: { consent_expiration_time: consent } } as ItemGetResponse };
+    async itemGet(req: ItemGetRequest) { return answer<ItemGetResponse>(req.access_token); },
+    async itemWebhookUpdate(req: ItemWebhookUpdateRequest) {
+      hooks.push(req.webhook ?? "");
+      return answer<ItemWebhookUpdateResponse>(req.access_token);
     },
   };
-  return { client, tokens };
+  return { client, tokens, hooks };
 }
 
 /** Returns a sync stand-in that records the rows it was asked to sync. */
@@ -150,10 +161,11 @@ async function checkRepair() {
   for (const b of BROKEN) {
     const stored = row({ ...b, access_token: sealToken("access-production-1") });
     const { db, patches } = repairDb(stored);
-    const { client, tokens } = itemClient(at(365));
+    const { client, tokens, hooks } = itemClient(at(365));
     const { sync, synced } = syncSpy();
-    const res = await repairItem(db, stored, client, sync);
-    assert.deepEqual(tokens, ["access-production-1"], "/item/get gets the opened token");
+    const res = await repairItem(db, stored, client, sync, webhookUrl("production", SITE));
+    assert.deepEqual(tokens, ["access-production-1"], "Plaid gets the opened token, in 1 call");
+    assert.deepEqual(hooks, [`${SITE}/api/plaid/webhook`], "a Fix in production sets the Item's webhook again");
     assert.deepEqual(patches, [{ status: "active", error_code: null, error_message: null,
       consent_expires_at: at(365) }], `${b.error_code} is cleared and the consent date reread`);
     assert.equal(synced.length, 1, "the Item is synced right away");
@@ -165,6 +177,20 @@ async function checkRepair() {
   }
 
   const stored = row(BROKEN[0]!);
+  {
+    const { db, patches } = repairDb(stored);
+    const { client, tokens, hooks } = itemClient(at(365));
+    await repairItem(db, stored, client, syncSpy().sync, webhookUrl("sandbox", SITE));
+    assert.deepEqual([tokens.length, hooks.length], [1, 0], "sandbox reads the Item and sets no webhook");
+    assert.equal(patches[0]!.consent_expires_at, at(365));
+  }
+  {
+    const { db, patches } = repairDb(stored);
+    const { sync, synced } = syncSpy();
+    await assert.rejects(repairItem(db, stored, itemClient(null, true).client, sync, webhookUrl("production", SITE)));
+    assert.deepEqual([patches.length, synced.length], [0, 0],
+        "a failed webhook update leaves the row and skips the sync");
+  }
   {
     const { db, patches } = repairDb(stored);
     const { sync, synced } = syncSpy();
