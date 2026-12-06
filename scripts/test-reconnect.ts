@@ -49,7 +49,10 @@ async function checkLinkToken() {
     assert.ok(!(k in fix), `update mode sends no ${k}`);
   }
   assert.equal(fix.redirect_uri, `${SITE}/accounts`, "OAuth banks return to the Accounts page");
-  assert.equal(fix.webhook, `${SITE}/api/plaid/webhook`, "a Fix in production sends the webhook URL");
+  assert.equal(fix.webhook, undefined, "update mode sends no webhook, since Plaid ignores it there");
+  assert.equal(webhookUrl("production", "http://localhost:3000"), undefined, "a live Item never points at localhost");
+  assert.equal(webhookUrl("sandbox", SITE), undefined);
+  assert.equal(webhookUrl("production", `${SITE}/`), `${SITE}/api/plaid/webhook`, "a trailing slash adds no //");
   assert.deepEqual(fix.user, { client_user_id: "owner" });
   assert.deepEqual(fix.country_codes, ["US"]);
 
@@ -110,21 +113,22 @@ function repairDb(stored: Item, fail = false) {
 }
 
 /**
- * Returns a Plaid client whose /item/get and /item/webhook/update report `consent`, and records the access tokens
- * it was given and the webhook URLs it was asked to set.
+ * Returns a Plaid client whose /item/get reports `consent` and the Item's current `webhook`, and records the access
+ * tokens it was given and the webhook URLs it was asked to set. `fail` breaks /item/get, `hookFail` the update.
  */
-function itemClient(consent: string | null, fail = false) {
+function itemClient(consent: string | null, fail = false, webhook: string | null = null, hookFail = false) {
   const tokens: string[] = [], hooks: string[] = [];
-  const answer = <T>(token: string): { data: T } => {
-    tokens.push(token);
-    if (fail) throw Object.assign(new Error("Request failed"), { response: { data: { error_code: "INTERNAL" } } });
-    return { data: { item: { consent_expiration_time: consent } } as T };
-  };
+  const boom = () => Object.assign(new Error("Request failed"), { response: { data: { error_code: "INTERNAL" } } });
   const client: RepairClient = {
-    async itemGet(req: ItemGetRequest) { return answer<ItemGetResponse>(req.access_token); },
+    async itemGet(req: ItemGetRequest) {
+      tokens.push(req.access_token);
+      if (fail) throw boom();
+      return { data: { item: { consent_expiration_time: consent, webhook } } as ItemGetResponse };
+    },
     async itemWebhookUpdate(req: ItemWebhookUpdateRequest) {
       hooks.push(req.webhook ?? "");
-      return answer<ItemWebhookUpdateResponse>(req.access_token);
+      if (hookFail) throw boom();
+      return { data: {} as ItemWebhookUpdateResponse };
     },
   };
   return { client, tokens, hooks };
@@ -164,8 +168,8 @@ async function checkRepair() {
     const { client, tokens, hooks } = itemClient(at(365));
     const { sync, synced } = syncSpy();
     const res = await repairItem(db, stored, client, sync, webhookUrl("production", SITE));
-    assert.deepEqual(tokens, ["access-production-1"], "Plaid gets the opened token, in 1 call");
-    assert.deepEqual(hooks, [`${SITE}/api/plaid/webhook`], "a Fix in production sets the Item's webhook again");
+    assert.deepEqual(tokens, ["access-production-1"], "/item/get gets the opened token");
+    assert.deepEqual(hooks, [`${SITE}/api/plaid/webhook`], "a Fix in production sets a missing webhook");
     assert.deepEqual(patches, [{ status: "active", error_code: null, error_message: null,
       consent_expires_at: at(365) }], `${b.error_code} is cleared and the consent date reread`);
     assert.equal(synced.length, 1, "the Item is synced right away");
@@ -185,11 +189,23 @@ async function checkRepair() {
     assert.equal(patches[0]!.consent_expires_at, at(365));
   }
   {
+    const hook = webhookUrl("production", SITE)!;
+    const { client, hooks } = itemClient(at(365), false, hook);
+    await repairItem(repairDb(stored).db, stored, client, syncSpy().sync, hook);
+    assert.equal(hooks.length, 0, "an Item already on the URL is left alone");
+    const stale = itemClient(at(365), false, "https://old.example.test/api/plaid/webhook");
+    await repairItem(repairDb(stored).db, stored, stale.client, syncSpy().sync, hook);
+    assert.deepEqual(stale.hooks, [hook], "a stale webhook is repointed");
+  }
+  {
     const { db, patches } = repairDb(stored);
     const { sync, synced } = syncSpy();
-    await assert.rejects(repairItem(db, stored, itemClient(null, true).client, sync, webhookUrl("production", SITE)));
-    assert.deepEqual([patches.length, synced.length], [0, 0],
-        "a failed webhook update leaves the row and skips the sync");
+    const log = console.error;
+    console.error = () => {};
+    await repairItem(db, stored, itemClient(null, false, null, true).client, sync, webhookUrl("production", SITE));
+    console.error = log;
+    assert.deepEqual([patches.length, synced.length], [1, 1],
+        "a failed webhook update still clears and syncs the Item");
   }
   {
     const { db, patches } = repairDb(stored);

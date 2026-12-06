@@ -99,7 +99,7 @@ See `supabase/migrations/20261004200000_init.sql` and the later migrations for t
 
 - `0 12 * * *` → `GET /api/sync` (all Items; also keeps Supabase awake).
 - Manual "Sync now" button calls the same route with the owner session.
-- Plaid webhooks (`/api/plaid/webhook`): `TRANSACTIONS SYNC_UPDATES_AVAILABLE`, `HOLDINGS` and `INVESTMENTS_TRANSACTIONS DEFAULT_UPDATE` sync that Item after the 200 (`sync_runs.trigger = 'webhook'`); `ITEM` webhooks set `status`, `error_code` and a plain `error_message`. New Items get the URL at link time in production and Fix sets it again with `/item/webhook/update` once Link succeeds; `npm run plaid:webhooks -- --yes` sets it on existing ones.
+- Plaid webhooks (`/api/plaid/webhook`): `TRANSACTIONS SYNC_UPDATES_AVAILABLE`, `HOLDINGS` and `INVESTMENTS_TRANSACTIONS DEFAULT_UPDATE` sync that Item after the 200 (`sync_runs.trigger = 'webhook'`); `ITEM` webhooks set `status`, `error_code` and a plain `error_message`. New Items get the URL at link time in production and Fix repoints an Item whose webhook is missing or stale with `/item/webhook/update` once Link succeeds; `npm run plaid:webhooks -- --yes` sets it on existing ones.
 - Local backup (LaunchAgent `local.personal-finance-backup`, daily 03:30 on this Mac): `npm run backup` then `npm run backup -- --verify` in the main checkout, writing `~/dev/backups/personal-finance/YYYY-MM-DD.json.gz` (newest 30 kept, mode 600), log in `~/dev/logs/personal-finance-backup.log`.
 
 ## 6. Build phases

@@ -16,16 +16,20 @@ export interface LinkClient {
   linkTokenCreate(req: LinkTokenCreateRequest): Promise<{ data: LinkTokenCreateResponse }>;
 }
 
-/** Returns the webhook URL Plaid calls in production, or undefined in sandbox, which registers none. */
+/**
+ * Returns the webhook URL Plaid calls in production, or undefined in sandbox and for a site that is not https
+ * (local dev with production keys), so a live Item is never pointed at localhost.
+ */
 export function webhookUrl(env: PlaidEnv, siteUrl: string): string | undefined {
-  return env === "production" ? `${siteUrl}/api/plaid/webhook` : undefined;
+  return env === "production" && siteUrl.startsWith("https://") ?
+      new URL("/api/plaid/webhook", siteUrl).href : undefined;
 }
 
 /**
  * Creates a link token and returns it. With `item` (its opened access token and stored error code), the token opens
  * update mode for that Item, with no products and account selection on when the bank reported new accounts. A new
- * Item asks for 2 years of history. In production a new Item registers the webhook URL here; update mode does not
- * change an Item's webhook, so the repair sets it with /item/webhook/update.
+ * Item asks for 2 years of history and, in production, registers the webhook URL. Update mode sends no webhook,
+ * since Plaid ignores it there; the repair sets it with /item/webhook/update.
  */
 export async function createLinkToken(
   plaid: LinkClient, env: PlaidEnv, siteUrl: string, item?: { accessToken: string; errorCode: string | null },
@@ -36,7 +40,6 @@ export async function createLinkToken(
     client_name: "personal-finance",
     country_codes: PLAID_COUNTRY_CODES,
     language: "en",
-    ...(webhook ? { webhook } : {}),
     // OAuth institutions (Chase, WF, US Bank) return here. Must be registered in the Plaid dashboard for production.
     ...(env === "production" ? { redirect_uri: `${siteUrl}/accounts` } : {}),
   };
@@ -46,6 +49,7 @@ export async function createLinkToken(
     ...(item.errorCode === "NEW_ACCOUNTS_AVAILABLE" ? { update: { account_selection_enabled: true } } : {}),
   } : {
     ...base,
+    ...(webhook ? { webhook } : {}),
     products: PLAID_PRODUCTS,
     optional_products: PLAID_OPTIONAL_PRODUCTS,
     transactions: { days_requested: 730 },
